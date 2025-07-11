@@ -2,10 +2,13 @@
 (define-constant ERR-INVALID-SCORE (err u101))
 (define-constant ERR-USER-NOT-FOUND (err u102))
 (define-constant ERR-INVALID-AMOUNT (err u103))
+(define-constant ERR-ALREADY-DECAYED (err u104))
 
 (define-data-var admin principal tx-sender)
 (define-data-var min-stake-amount uint u1000)
 (define-data-var min-payment-amount uint u100)
+(define-data-var decay-rate uint u5)
+(define-data-var decay-threshold uint u1000)
 
 (define-map user-scores
     principal
@@ -27,10 +30,31 @@
     }
 )
 
-(define-read-only (get-credit-score (user principal))
+(define-read-only (calculate-decay (user principal))
     (match (map-get? user-scores user)
-        score-data (ok (get credit-score score-data))
+        score-data (let (
+                (current-score (get credit-score score-data))
+                (last-update (get last-update score-data))
+                (blocks-passed (- burn-block-height last-update))
+                (decay-periods (/ blocks-passed (var-get decay-threshold)))
+                (decay-amount (* decay-periods (var-get decay-rate)))
+            )
+            (ok {
+                current-score: current-score,
+                decay-amount: decay-amount,
+                new-score: (if (> current-score decay-amount) 
+                    (- current-score decay-amount) 
+                    u0)
+            })
+        )
         (err ERR-USER-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-credit-score (user principal))
+    (match (calculate-decay user)
+        decay-info (ok (get new-score decay-info))
+        error error
     )
 )
 
@@ -123,6 +147,39 @@
 (define-public (set-min-payment-amount (amount uint))
     (if (is-eq tx-sender (var-get admin))
         (ok (var-set min-payment-amount amount))
+        (err ERR-NOT-AUTHORIZED)
+    )
+)
+
+(define-public (apply-decay (user principal))
+    (let (
+            (decay-info (unwrap! (calculate-decay user) (err ERR-USER-NOT-FOUND)))
+            (user-data (unwrap! (map-get? user-scores user) (err ERR-USER-NOT-FOUND)))
+            (current-score (get current-score decay-info))
+            (new-score (get new-score decay-info))
+        )
+        (if (is-eq current-score new-score)
+            (err ERR-ALREADY-DECAYED)
+            (ok (map-set user-scores user
+                (merge user-data {
+                    credit-score: new-score,
+                    last-update: burn-block-height,
+                })
+            ))
+        )
+    )
+)
+
+(define-public (set-decay-rate (rate uint))
+    (if (is-eq tx-sender (var-get admin))
+        (ok (var-set decay-rate rate))
+        (err ERR-NOT-AUTHORIZED)
+    )
+)
+
+(define-public (set-decay-threshold (threshold uint))
+    (if (is-eq tx-sender (var-get admin))
+        (ok (var-set decay-threshold threshold))
         (err ERR-NOT-AUTHORIZED)
     )
 )
