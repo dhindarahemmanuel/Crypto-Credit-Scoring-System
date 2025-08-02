@@ -3,6 +3,7 @@
 (define-constant ERR-USER-NOT-FOUND (err u102))
 (define-constant ERR-INVALID-AMOUNT (err u103))
 (define-constant ERR-ALREADY-DECAYED (err u104))
+(define-constant ERR-EMPTY-HISTORY (err u105))
 
 (define-data-var admin principal tx-sender)
 (define-data-var min-stake-amount uint u1000)
@@ -30,6 +31,22 @@
     }
 )
 
+(define-map score-history
+    {
+        user: principal,
+        timestamp: uint,
+    }
+    {
+        score: uint,
+        reason: (string-ascii 50),
+    }
+)
+
+(define-map user-history-count
+    principal
+    { total-entries: uint }
+)
+
 (define-read-only (calculate-decay (user principal))
     (match (map-get? user-scores user)
         score-data (let (
@@ -42,9 +59,10 @@
             (ok {
                 current-score: current-score,
                 decay-amount: decay-amount,
-                new-score: (if (> current-score decay-amount) 
-                    (- current-score decay-amount) 
-                    u0)
+                new-score: (if (> current-score decay-amount)
+                    (- current-score decay-amount)
+                    u0
+                ),
             })
         )
         (err ERR-USER-NOT-FOUND)
@@ -54,7 +72,8 @@
 (define-read-only (get-credit-score (user principal))
     (match (calculate-decay user)
         decay-info (ok (get new-score decay-info))
-        error error
+        error
+        error
     )
 )
 
@@ -62,6 +81,49 @@
     (match (map-get? user-scores user)
         score-data (ok score-data)
         (err ERR-USER-NOT-FOUND)
+    )
+)
+
+(define-private (record-score-change
+        (user principal)
+        (new-score uint)
+        (reason (string-ascii 50))
+    )
+    (let (
+            (current-time burn-block-height)
+            (history-count (default-to { total-entries: u0 } (map-get? user-history-count user)))
+            (new-count (+ (get total-entries history-count) u1))
+        )
+        (begin
+            (map-set score-history {
+                user: user,
+                timestamp: current-time,
+            } {
+                score: new-score,
+                reason: reason,
+            })
+            (map-set user-history-count user { total-entries: new-count })
+        )
+    )
+)
+
+(define-read-only (get-score-history
+        (user principal)
+        (timestamp uint)
+    )
+    (match (map-get? score-history {
+        user: user,
+        timestamp: timestamp,
+    })
+        history-entry (ok history-entry)
+        (err ERR-USER-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-history-count (user principal))
+    (match (map-get? user-history-count user)
+        count-data (ok (get total-entries count-data))
+        (ok u0)
     )
 )
 
@@ -73,7 +135,10 @@
             payment-history: (list),
             last-update: burn-block-height,
         }))
-        (ok (map-set user-scores tx-sender initial-data))
+        (begin
+            (record-score-change tx-sender u500 "Initial")
+            (ok (map-set user-scores tx-sender initial-data))
+        )
     )
 )
 
@@ -82,17 +147,21 @@
             (user-data (unwrap! (map-get? user-scores tx-sender) (err ERR-USER-NOT-FOUND)))
             (current-score (get credit-score user-data))
             (payment-history (get payment-history user-data))
+            (new-score (+ current-score u10))
         )
         (if (< amount (var-get min-payment-amount))
             (err ERR-INVALID-AMOUNT)
-            (ok (map-set user-scores tx-sender
-                (merge user-data {
-                    credit-score: (+ current-score u10),
-                    total-payments: (+ (get total-payments user-data) u1),
-                    payment-history: (unwrap-panic (as-max-len? (append payment-history amount) u10)),
-                    last-update: burn-block-height,
-                })
-            ))
+            (begin
+                (record-score-change tx-sender new-score "Payment")
+                (ok (map-set user-scores tx-sender
+                    (merge user-data {
+                        credit-score: new-score,
+                        total-payments: (+ (get total-payments user-data) u1),
+                        payment-history: (unwrap-panic (as-max-len? (append payment-history amount) u10)),
+                        last-update: burn-block-height,
+                    })
+                ))
+            )
         )
     )
 )
@@ -123,12 +192,15 @@
     (if (is-eq tx-sender (var-get admin))
         (if (and (>= new-score u0) (<= new-score u1000))
             (match (map-get? user-scores user)
-                score-data (ok (map-set user-scores user
-                    (merge score-data {
-                        credit-score: new-score,
-                        last-update: burn-block-height,
-                    })
-                ))
+                score-data (begin
+                    (record-score-change user new-score "Admin")
+                    (ok (map-set user-scores user
+                        (merge score-data {
+                            credit-score: new-score,
+                            last-update: burn-block-height,
+                        })
+                    ))
+                )
                 (err ERR-USER-NOT-FOUND)
             )
             (err ERR-INVALID-SCORE)
@@ -160,12 +232,15 @@
         )
         (if (is-eq current-score new-score)
             (err ERR-ALREADY-DECAYED)
-            (ok (map-set user-scores user
-                (merge user-data {
-                    credit-score: new-score,
-                    last-update: burn-block-height,
-                })
-            ))
+            (begin
+                (record-score-change user new-score "Decay")
+                (ok (map-set user-scores user
+                    (merge user-data {
+                        credit-score: new-score,
+                        last-update: burn-block-height,
+                    })
+                ))
+            )
         )
     )
 )
