@@ -4,6 +4,8 @@
 (define-constant ERR-INVALID-AMOUNT (err u103))
 (define-constant ERR-ALREADY-DECAYED (err u104))
 (define-constant ERR-EMPTY-HISTORY (err u105))
+(define-constant ERR-INVALID-THRESHOLD (err u106))
+(define-constant ERR-THRESHOLD-EXISTS (err u107))
 
 (define-data-var admin principal tx-sender)
 (define-data-var min-stake-amount uint u1000)
@@ -45,6 +47,37 @@
 (define-map user-history-count
     principal
     { total-entries: uint }
+)
+
+(define-map threshold-alerts
+    {
+        user: principal,
+        threshold-value: uint,
+    }
+    {
+        alert-type: (string-ascii 20),
+        is-active: bool,
+        last-triggered: uint,
+    }
+)
+
+(define-map alert-events
+    {
+        user: principal,
+        alert-id: uint,
+    }
+    {
+        threshold-value: uint,
+        alert-type: (string-ascii 20),
+        triggered-at: uint,
+        score-before: uint,
+        score-after: uint,
+    }
+)
+
+(define-map user-alert-count
+    principal
+    { total-alerts: uint }
 )
 
 (define-read-only (calculate-decay (user principal))
@@ -127,6 +160,140 @@
     )
 )
 
+(define-private (trigger-threshold-alert
+        (user principal)
+        (threshold-value uint)
+        (alert-type (string-ascii 20))
+        (score-before uint)
+        (score-after uint)
+    )
+    (let (
+            (current-time burn-block-height)
+            (alert-count (default-to { total-alerts: u0 } (map-get? user-alert-count user)))
+            (new-alert-count (+ (get total-alerts alert-count) u1))
+        )
+        (begin
+            (map-set alert-events {
+                user: user,
+                alert-id: (get total-alerts alert-count),
+            } {
+                threshold-value: threshold-value,
+                alert-type: alert-type,
+                triggered-at: current-time,
+                score-before: score-before,
+                score-after: score-after,
+            })
+            (map-set user-alert-count user { total-alerts: new-alert-count })
+            (map-set threshold-alerts {
+                user: user,
+                threshold-value: threshold-value,
+            } {
+                alert-type: alert-type,
+                is-active: true,
+                last-triggered: current-time,
+            })
+        )
+    )
+)
+
+(define-private (check-threshold-alerts
+        (user principal)
+        (old-score uint)
+        (new-score uint)
+    )
+    (let (
+            (low-threshold (map-get? threshold-alerts {
+                user: user,
+                threshold-value: u300,
+            }))
+            (high-threshold (map-get? threshold-alerts {
+                user: user,
+                threshold-value: u800,
+            }))
+        )
+        (begin
+            (if (and (>= old-score u300) (< new-score u300))
+                (if (is-some low-threshold)
+                    (trigger-threshold-alert user u300 "credit-risk" old-score
+                        new-score
+                    )
+                    false
+                )
+                false
+            )
+            (if (and (< old-score u800) (>= new-score u800))
+                (if (is-some high-threshold)
+                    (trigger-threshold-alert user u800 "excellent-credit"
+                        old-score new-score
+                    )
+                    false
+                )
+                false
+            )
+        )
+    )
+)
+
+(define-read-only (get-user-alerts
+        (user principal)
+        (alert-id uint)
+    )
+    (match (map-get? alert-events {
+        user: user,
+        alert-id: alert-id,
+    })
+        alert-data (ok alert-data)
+        (err ERR-USER-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-alert-count (user principal))
+    (match (map-get? user-alert-count user)
+        count-data (ok (get total-alerts count-data))
+        (ok u0)
+    )
+)
+
+(define-public (set-threshold-alert
+        (threshold-value uint)
+        (alert-type (string-ascii 20))
+    )
+    (if (and (> threshold-value u0) (<= threshold-value u1000))
+        (let ((existing-alert (map-get? threshold-alerts {
+                user: tx-sender,
+                threshold-value: threshold-value,
+            })))
+            (if (is-some existing-alert)
+                (err ERR-THRESHOLD-EXISTS)
+                (ok (map-set threshold-alerts {
+                    user: tx-sender,
+                    threshold-value: threshold-value,
+                } {
+                    alert-type: alert-type,
+                    is-active: true,
+                    last-triggered: u0,
+                }))
+            )
+        )
+        (err ERR-INVALID-THRESHOLD)
+    )
+)
+
+(define-public (deactivate-threshold-alert (threshold-value uint))
+    (match (map-get? threshold-alerts {
+        user: tx-sender,
+        threshold-value: threshold-value,
+    })
+        alert-data (ok (map-set threshold-alerts {
+            user: tx-sender,
+            threshold-value: threshold-value,
+        }
+            (merge alert-data { is-active: false })
+        ))
+        (err ERR-USER-NOT-FOUND)
+    )
+)
+
 (define-public (initialize-user)
     (let ((initial-data {
             credit-score: u500,
@@ -152,6 +319,7 @@
         (if (< amount (var-get min-payment-amount))
             (err ERR-INVALID-AMOUNT)
             (begin
+                (check-threshold-alerts tx-sender current-score new-score)
                 (record-score-change tx-sender new-score "Payment")
                 (ok (map-set user-scores tx-sender
                     (merge user-data {
@@ -192,14 +360,17 @@
     (if (is-eq tx-sender (var-get admin))
         (if (and (>= new-score u0) (<= new-score u1000))
             (match (map-get? user-scores user)
-                score-data (begin
-                    (record-score-change user new-score "Admin")
-                    (ok (map-set user-scores user
-                        (merge score-data {
-                            credit-score: new-score,
-                            last-update: burn-block-height,
-                        })
-                    ))
+                score-data (let ((current-score (get credit-score score-data)))
+                    (begin
+                        (check-threshold-alerts user current-score new-score)
+                        (record-score-change user new-score "Admin")
+                        (ok (map-set user-scores user
+                            (merge score-data {
+                                credit-score: new-score,
+                                last-update: burn-block-height,
+                            })
+                        ))
+                    )
                 )
                 (err ERR-USER-NOT-FOUND)
             )
@@ -233,6 +404,7 @@
         (if (is-eq current-score new-score)
             (err ERR-ALREADY-DECAYED)
             (begin
+                (check-threshold-alerts user current-score new-score)
                 (record-score-change user new-score "Decay")
                 (ok (map-set user-scores user
                     (merge user-data {
