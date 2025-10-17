@@ -6,6 +6,9 @@
 (define-constant ERR-EMPTY-HISTORY (err u105))
 (define-constant ERR-INVALID-THRESHOLD (err u106))
 (define-constant ERR-THRESHOLD-EXISTS (err u107))
+(define-constant ERR-INSUFFICIENT-HISTORY (err u108))
+(define-constant ERR-REPORT-NOT-FOUND (err u109))
+(define-constant ERR-INVALID-REPORT-TYPE (err u110))
 
 (define-data-var admin principal tx-sender)
 (define-data-var min-stake-amount uint u1000)
@@ -78,6 +81,32 @@
 (define-map user-alert-count
     principal
     { total-alerts: uint }
+)
+
+;; Credit Report Generation Maps
+(define-map credit-reports
+    {
+        user: principal,
+        report-id: uint,
+    }
+    {
+        report-type: (string-ascii 20),
+        credit-score: uint,
+        risk-level: (string-ascii 15),
+        payment-reliability: uint,
+        stake-history: uint,
+        total-payments: uint,
+        average-payment: uint,
+        credit-utilization: uint,
+        recommendations: (list 3 (string-ascii 100)),
+        generated-at: uint,
+        validity-period: uint,
+    }
+)
+
+(define-map user-report-count
+    principal
+    { total-reports: uint }
 )
 
 (define-read-only (calculate-decay (user principal))
@@ -429,4 +458,168 @@
         (ok (var-set decay-threshold threshold))
         (err ERR-NOT-AUTHORIZED)
     )
+)
+
+;; Credit Score Report Generation Functions
+(define-private (calculate-payment-reliability (user principal))
+    (match (map-get? user-scores user)
+        user-data (let (
+                (payment-history (get payment-history user-data))
+                (total-payments (get total-payments user-data))
+                (history-length (len payment-history))
+            )
+            (if (> history-length u0)
+                (let (
+                        (consistent-payments (fold count-consistent-payments payment-history u0))
+                        (reliability-score (/ (* consistent-payments u100) history-length))
+                    )
+                    (ok reliability-score)
+                )
+                (ok u0)
+            )
+        )
+        (err ERR-USER-NOT-FOUND)
+    )
+)
+
+(define-private (count-consistent-payments (payment uint) (acc uint))
+    (if (>= payment (var-get min-payment-amount))
+        (+ acc u1)
+        acc
+    )
+)
+
+(define-private (determine-risk-level (credit-score uint))
+    (if (>= credit-score u800)
+        "low"
+        (if (>= credit-score u600)
+            "medium"
+            (if (>= credit-score u400)
+                "high"
+                "very-high"
+            )
+        )
+    )
+)
+
+(define-private (generate-recommendations (credit-score uint) (payment-reliability uint))
+    (let (
+            (recommendations (list))
+        )
+        (if (< credit-score u600)
+            (unwrap-panic (as-max-len? (append recommendations "Increase payment frequency to improve score") u3))
+            (if (< payment-reliability u70)
+                (unwrap-panic (as-max-len? (append recommendations "Maintain consistent payment amounts") u3))
+                (if (< credit-score u800)
+                    (unwrap-panic (as-max-len? (append recommendations "Consider staking tokens for score boost") u3))
+                    (unwrap-panic (as-max-len? (append recommendations "Excellent credit profile - maintain current behavior") u3))
+                )
+            )
+        )
+    )
+)
+
+(define-private (calculate-average-payment (user principal))
+    (match (map-get? user-scores user)
+        user-data (let (
+                (payment-history (get payment-history user-data))
+                (history-length (len payment-history))
+            )
+            (if (> history-length u0)
+                (/ (fold + payment-history u0) history-length)
+                u0
+            )
+        )
+        u0
+    )
+)
+
+(define-read-only (get-credit-report
+        (user principal)
+        (report-id uint)
+    )
+    (match (map-get? credit-reports {
+        user: user,
+        report-id: report-id,
+    })
+        report-data (ok report-data)
+        (err ERR-REPORT-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-user-report-count (user principal))
+    (match (map-get? user-report-count user)
+        count-data (ok (get total-reports count-data))
+        (ok u0)
+    )
+)
+
+(define-read-only (get-latest-report (user principal))
+    (match (map-get? user-report-count user)
+        count-data (let (
+                (latest-id (- (get total-reports count-data) u1))
+            )
+            (get-credit-report user latest-id)
+        )
+        (err ERR-REPORT-NOT-FOUND)
+    )
+)
+
+(define-public (generate-credit-report (report-type (string-ascii 20)))
+    (let (
+            (user-data (unwrap! (map-get? user-scores tx-sender) (err ERR-USER-NOT-FOUND)))
+            (current-score (unwrap! (get-credit-score tx-sender) (err ERR-USER-NOT-FOUND)))
+            (payment-reliability (unwrap! (calculate-payment-reliability tx-sender) (err ERR-USER-NOT-FOUND)))
+            (report-count (default-to { total-reports: u0 } (map-get? user-report-count tx-sender)))
+            (new-report-id (get total-reports report-count))
+            (new-count (+ (get total-reports report-count) u1))
+            (risk-level (determine-risk-level current-score))
+            (recommendations (generate-recommendations current-score payment-reliability))
+            (average-payment (calculate-average-payment tx-sender))
+            (stake-data (map-get? staking-data tx-sender))
+            (stake-amount (match stake-data
+                data (get amount data)
+                u0
+            ))
+            (credit-utilization (if (> stake-amount u0)
+                (/ (* current-score u100) u1000)
+                u0
+            ))
+        )
+        (if (> (get total-payments user-data) u0)
+            (begin
+                (map-set credit-reports {
+                    user: tx-sender,
+                    report-id: new-report-id,
+                } {
+                    report-type: report-type,
+                    credit-score: current-score,
+                    risk-level: risk-level,
+                    payment-reliability: payment-reliability,
+                    stake-history: stake-amount,
+                    total-payments: (get total-payments user-data),
+                    average-payment: average-payment,
+                    credit-utilization: credit-utilization,
+                    recommendations: recommendations,
+                    generated-at: burn-block-height,
+                    validity-period: u1000, ;; Valid for 1000 blocks
+                })
+                (map-set user-report-count tx-sender { total-reports: new-count })
+                (ok new-report-id)
+            )
+            (err ERR-INSUFFICIENT-HISTORY)
+        )
+    )
+)
+
+(define-public (generate-detailed-report)
+    (generate-credit-report "detailed")
+)
+
+(define-public (generate-summary-report)
+    (generate-credit-report "summary")
+)
+
+(define-public (generate-risk-assessment)
+    (generate-credit-report "risk-assessment")
 )
