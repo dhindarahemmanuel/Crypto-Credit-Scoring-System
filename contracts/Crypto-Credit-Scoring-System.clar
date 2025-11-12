@@ -482,7 +482,10 @@
     )
 )
 
-(define-private (count-consistent-payments (payment uint) (acc uint))
+(define-private (count-consistent-payments
+        (payment uint)
+        (acc uint)
+    )
     (if (>= payment (var-get min-payment-amount))
         (+ acc u1)
         acc
@@ -502,17 +505,36 @@
     )
 )
 
-(define-private (generate-recommendations (credit-score uint) (payment-reliability uint))
-    (let (
-            (recommendations (list))
-        )
+(define-private (generate-recommendations
+        (credit-score uint)
+        (payment-reliability uint)
+    )
+    (let ((recommendations (list)))
         (if (< credit-score u600)
-            (unwrap-panic (as-max-len? (append recommendations "Increase payment frequency to improve score") u3))
+            (unwrap-panic (as-max-len?
+                (append recommendations
+                    "Increase payment frequency to improve score"
+                )
+                u3
+            ))
             (if (< payment-reliability u70)
-                (unwrap-panic (as-max-len? (append recommendations "Maintain consistent payment amounts") u3))
+                (unwrap-panic (as-max-len?
+                    (append recommendations "Maintain consistent payment amounts")
+                    u3
+                ))
                 (if (< credit-score u800)
-                    (unwrap-panic (as-max-len? (append recommendations "Consider staking tokens for score boost") u3))
-                    (unwrap-panic (as-max-len? (append recommendations "Excellent credit profile - maintain current behavior") u3))
+                    (unwrap-panic (as-max-len?
+                        (append recommendations
+                            "Consider staking tokens for score boost"
+                        )
+                        u3
+                    ))
+                    (unwrap-panic (as-max-len?
+                        (append recommendations
+                            "Excellent credit profile - maintain current behavior"
+                        )
+                        u3
+                    ))
                 )
             )
         )
@@ -556,9 +578,7 @@
 
 (define-read-only (get-latest-report (user principal))
     (match (map-get? user-report-count user)
-        count-data (let (
-                (latest-id (- (get total-reports count-data) u1))
-            )
+        count-data (let ((latest-id (- (get total-reports count-data) u1)))
             (get-credit-report user latest-id)
         )
         (err ERR-REPORT-NOT-FOUND)
@@ -569,8 +589,12 @@
     (let (
             (user-data (unwrap! (map-get? user-scores tx-sender) (err ERR-USER-NOT-FOUND)))
             (current-score (unwrap! (get-credit-score tx-sender) (err ERR-USER-NOT-FOUND)))
-            (payment-reliability (unwrap! (calculate-payment-reliability tx-sender) (err ERR-USER-NOT-FOUND)))
-            (report-count (default-to { total-reports: u0 } (map-get? user-report-count tx-sender)))
+            (payment-reliability (unwrap! (calculate-payment-reliability tx-sender)
+                (err ERR-USER-NOT-FOUND)
+            ))
+            (report-count (default-to { total-reports: u0 }
+                (map-get? user-report-count tx-sender)
+            ))
             (new-report-id (get total-reports report-count))
             (new-count (+ (get total-reports report-count) u1))
             (risk-level (determine-risk-level current-score))
@@ -622,4 +646,63 @@
 
 (define-public (generate-risk-assessment)
     (generate-credit-report "risk-assessment")
+)
+
+(define-map cr-consents
+    {
+        owner: principal,
+        viewer: principal,
+    }
+    { allowed: bool }
+)
+(define-map cr-reports
+    { owner: principal }
+    { report: (string-utf8 512) }
+)
+
+(define-public (cr-set-report (report (string-utf8 512)))
+    (begin
+        (map-set cr-reports { owner: tx-sender } { report: report })
+        (ok true)
+    )
+)
+
+(define-public (cr-grant-consent (viewer principal))
+    (begin
+        (map-set cr-consents {
+            owner: tx-sender,
+            viewer: viewer,
+        } { allowed: true }
+        )
+        (ok true)
+    )
+)
+
+(define-public (cr-revoke-consent (viewer principal))
+    (begin
+        (map-delete cr-consents {
+            owner: tx-sender,
+            viewer: viewer,
+        })
+        (ok true)
+    )
+)
+
+(define-read-only (cr-read-report (owner principal))
+    (let (
+            (own (is-eq owner tx-sender))
+            (cons (map-get? cr-consents {
+                owner: owner,
+                viewer: tx-sender,
+            }))
+            (rep (map-get? cr-reports { owner: owner }))
+        )
+        (if (or own (is-some cons))
+            (match rep
+                r (ok (get report r))
+                (err u404)
+            )
+            (err u403)
+        )
+    )
 )
